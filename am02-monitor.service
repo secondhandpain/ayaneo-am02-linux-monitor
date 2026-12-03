@@ -1,0 +1,12 @@
+[Unit]
+Description=AYANEO AM02 Mini Screen Telemetry Monitor
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/am02-monitor
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
