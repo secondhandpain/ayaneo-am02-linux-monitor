@@ -3,8 +3,39 @@ import os, time, zlib, struct, select, subprocess, shutil, glob, re, socket, fcn
 from datetime import datetime
 
 PORT = "/dev/ttyS0"
+_FAN_HWMON_PATH = None
+_FAN_HWMON_CHECKED = False
 
-def get_fan_rpm():
+def boot_time():
+    """Monotonic clock that keeps advancing while the system is suspended."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
+
+def find_hwmon_fan():
+    for hw in glob.glob("/sys/class/hwmon/hwmon*"):
+        name_p = os.path.join(hw, "name")
+        if not os.path.exists(name_p):
+            continue
+        try:
+            name = open(name_p).read().strip().lower()
+            if name.startswith("it86") or name.startswith("it87"):
+                fans = sorted(glob.glob(os.path.join(hw, "fan*_input")))
+                # Prefer a fan channel with non-zero RPM
+                for f_p in fans:
+                    try:
+                        if int(open(f_p).read().strip()) > 0:
+                            return f_p
+                    except Exception:
+                        pass
+                if fans:
+                    return fans[0]
+        except Exception:
+            pass
+    return None
+
+def get_fan_rpm_port():
     fd = None
     try:
         fd = os.open("/dev/port", os.O_RDWR)
@@ -28,6 +59,32 @@ def get_fan_rpm():
                 os.close(fd)
             except Exception:
                 pass
+
+def get_fan_rpm():
+    global _FAN_HWMON_PATH, _FAN_HWMON_CHECKED
+    if not _FAN_HWMON_CHECKED:
+        _FAN_HWMON_PATH = find_hwmon_fan()
+        _FAN_HWMON_CHECKED = True
+
+    if _FAN_HWMON_PATH:
+        try:
+            return int(open(_FAN_HWMON_PATH).read().strip())
+        except Exception:
+            _FAN_HWMON_PATH = None
+
+    return get_fan_rpm_port()
+
+def get_os_name():
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("ID="):
+                    val = line.split("=", 1)[1].strip().strip('"').upper()
+                    if val:
+                        return val[:15]
+    except Exception:
+        pass
+    return "LINUX"
 
 def get_local_ip():
     try:
@@ -178,7 +235,7 @@ def build_packet(cmd, screen_en=None, share_bytes=None):
     crc = zlib.crc32(d) & 0xffffffff
     return struct.pack("<I", crc) + d
 
-def build_share(cpu_pct, c_pwr, c_temp, c_freq, g_pct, g_pwr, g_temp, g_freq, ram_u, ram_t, ssd_u, ssd_t, fan_rpm, down_kbs, up_kbs, tdp_w, cur_tdp):
+def build_share(cpu_pct, c_pwr, c_temp, c_freq, g_pct, g_pwr, g_temp, g_freq, ram_u, ram_t, ssd_u, ssd_t, fan_rpm, down_kbs, up_kbs, tdp_w, cur_tdp, os_name):
     b = bytearray(218)
     struct.pack_into("<ffii", b, 0x12, cpu_pct, c_pwr, c_temp, c_freq)
     struct.pack_into("<ffii", b, 0x22, g_pct, g_pwr, g_temp, g_freq)
@@ -193,7 +250,7 @@ def build_share(cpu_pct, c_pwr, c_temp, c_freq, g_pct, g_pwr, g_temp, g_freq, ra
     struct.pack_into("<HBBBBBB", b, 0x6c, now.year, now.month, now.day, wday, now.hour, now.minute, now.second)
     b[0x74] = 0
     b[0x75] = 1
-    put_str(b, 0x76, 16, "FEDORA")
+    put_str(b, 0x76, 16, os_name)
     put_str(b, 0x86, 16, get_local_ip())
     put_str(b, 0x96, 32, get_uptime_str())
     put_str(b, 0xb6, 12, get_kernel_str())
@@ -212,19 +269,22 @@ def main():
     fd = os.open(PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     handshake(fd)
 
+    os_name = get_os_name()
     prev_idle, prev_total = read_cpu_times()
     prev_uj, max_uj = read_rapl_uj()
     prev_rx, prev_tx = get_net_bytes()
-    prev_t = time.monotonic()
+    prev_t = boot_time()
 
     while True:
         time.sleep(1.0)
-        now_t = time.monotonic()
+        now_t = boot_time()
         dt = max(0.1, now_t - prev_t)
         prev_t = now_t
 
+        # After suspend/resume the display loses its state, so re-sync it.
         if dt > 5.0:
             handshake(fd)
+            dt = 1.0
 
         idle, total = read_cpu_times()
         d_total = max(1, total - prev_total)
@@ -241,26 +301,24 @@ def main():
             prev_uj = cur_uj
         else:
             cpu_pwr = g_pwr
-
         cur_tdp = g_pwr if g_pwr > 0 else cpu_pwr
         rx, tx = get_net_bytes()
         down_kbs = int((rx - prev_rx) / 1024 / dt)
         up_kbs = int((tx - prev_tx) / 1024 / dt)
         prev_rx, prev_tx = rx, tx
-
         ram_u, ram_t = get_ram_gb()
         du = shutil.disk_usage("/")
-        ssd_t = round(du.total / (1024**3))
-        ssd_u = round(du.used / (1024**3))
-
+        ssd_t = round(du.total / (1024 ** 3))
+        ssd_u = round(du.used / (1024 ** 3))
         share = build_share(
             cpu_pct, cpu_pwr, get_cpu_temp(), get_cpu_freq(),
             g_pct, g_pwr, g_temp, g_freq,
             ram_u, ram_t, ssd_u, ssd_t, get_fan_rpm(),
-            down_kbs, up_kbs, cap_w, cur_tdp
+            down_kbs, up_kbs, cap_w, cur_tdp, os_name
         )
         os.write(fd, build_packet(2, None, share))
         while select.select([fd], [], [], 0.01)[0]:
             os.read(fd, 512)
 
-main()
+if __name__ == "__main__":
+    main()
