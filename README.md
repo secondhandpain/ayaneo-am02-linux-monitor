@@ -34,4 +34,4 @@ sudo ./uninstall.sh
 ```
 
 ## Credits
-Serial frame layout and ITE Super I/O register offsets based on reverse-engineering work in [HHHHHarris/ayalite](https://github.com/HHHHHarris/ayalite).
+Serial frame layout and ITE Super I/O register offsets based on reverse-engineering work in [HHHHHarris/ayalite](https://github.com/HHHHHarris/ayalite) and [renyuanluo-cloud/am02-reverse](https://github.com/renyuanluo-cloud/am02-reverse).
