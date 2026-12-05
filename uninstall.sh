@@ -8,7 +8,8 @@ fi
 
 systemctl disable --now am02-monitor.service 2>/dev/null || true
 rm -f /etc/systemd/system/am02-monitor.service
-rm -f /usr/local/bin/am02-monitor /usr/local/bin/am02-screen
+rm -f /usr/local/bin/am02-monitor
+rm -f /etc/modules-load.d/am02-it87.conf /etc/modprobe.d/am02-it87.conf
 systemctl daemon-reload
 
 echo "Uninstalled."
