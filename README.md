@@ -46,6 +46,8 @@ sudo am02-monitor on
 sudo am02-monitor status
 ```
 
+`status` also prints the detected TDP limit (for example `tdp: 45 W`) when one is available.
+
 ## Uninstall
 ```bash
 chmod +x uninstall.sh
@@ -56,7 +58,8 @@ This also removes the `it87` module-load config (`/etc/modules-load.d/am02-it87.
 
 ## Notes
 - The daemon validates the screen's 29-byte responses, re-handshakes after suspend/resume, and reconnects if the serial port fails.
-- TDP mode/limit fields are read from `ryzenadj -i` when it is installed; otherwise they stay at 0 W / Office. Screen touch `Set`/`Reset` commands are parsed and logged but TDP is not changed.
+- TDP mode/limit fields use the first available source: `AM02_TDP_WATTS`, `ryzenadj -i`, RAPL power limits, or hwmon `power1_cap` (all sysfs sources need no extra packages). Screen touch `Set`/`Reset` commands are parsed and logged but TDP is not changed.
+- To pin the displayed limit on systems that expose none of these, create `/etc/am02-monitor.conf` with `AM02_TDP_WATTS=45` and restart the service.
 
 ## Credits
 Serial frame layout, 29-byte response format, `gpu_metrics` layout, and ITE Super I/O details are based on reverse-engineering work in [HHHHHarris/ayalite](https://github.com/HHHHHarris/ayalite) and [renyuanluo-cloud/am02-reverse](https://github.com/renyuanluo-cloud/am02-reverse).
