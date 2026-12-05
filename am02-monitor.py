@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-import os, sys, time, zlib, struct, select, subprocess, shutil, glob, re, socket, fcntl
+import os, sys, time, zlib, struct, select, subprocess, shutil, glob, re, socket, fcntl, json, signal
 from datetime import datetime
 
 PORT = "/dev/ttyS0"
+SOCKET_PATH = os.environ.get("AM02_MONITOR_SOCK", "/run/am02-monitor.sock")
+RESP_LEN = 29
+
 _FAN_HWMON_PATH = None
 _FAN_HWMON_CHECKED = False
+_NET_IFACE = None
 
 def boot_time():
     """Monotonic clock that keeps advancing while the system is suspended."""
@@ -20,7 +24,7 @@ def find_hwmon_fan():
             continue
         try:
             name = open(name_p).read().strip().lower()
-            if name.startswith("it86") or name.startswith("it87"):
+            if name.startswith("it8"):
                 fans = sorted(glob.glob(os.path.join(hw, "fan*_input")))
                 # Prefer a fan channel with non-zero RPM
                 for f_p in fans:
@@ -124,14 +128,30 @@ def read_cpu_times():
     return parts[3] + parts[4], sum(parts)
 
 def read_rapl_uj():
-    for path in ("/sys/class/powercap/intel-rapl:0/energy_uj", "/sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj"):
-        if os.path.exists(path):
-            try:
-                max_p = os.path.join(os.path.dirname(path), "max_energy_range_uj")
-                max_v = int(open(max_p).read().strip()) if os.path.exists(max_p) else 0
-                return int(open(path).read().strip()), max_v
-            except Exception:
-                pass
+    base = "/sys/class/powercap"
+    paths = []
+    try:
+        for name in os.listdir(base):
+            if "rapl" in name:
+                paths.append(os.path.join(base, name))
+    except Exception:
+        pass
+
+    # Prefer the package domain (intel-rapl:0 / intel-rapl), then any RAPL domain.
+    def rank(path):
+        name = os.path.basename(path)
+        return (0 if name in ("intel-rapl:0", "intel-rapl") else 1, name)
+
+    for path in sorted(paths, key=rank):
+        energy_p = os.path.join(path, "energy_uj")
+        if not os.path.exists(energy_p):
+            continue
+        try:
+            max_p = os.path.join(path, "max_energy_range_uj")
+            max_v = int(open(max_p).read().strip()) if os.path.exists(max_p) else 0
+            return int(open(energy_p).read().strip()), max_v
+        except Exception:
+            pass
     return None, 0
 
 def get_cpu_temp():
@@ -156,8 +176,47 @@ def get_cpu_freq():
             pass
     return max(freqs) if freqs else 0
 
-def get_gpu_stats():
-    usage, power, cap_w, temp, freq = 0.0, 0.0, 45, 0, 0
+def _u16(buf, offset):
+    if offset + 2 <= len(buf):
+        return struct.unpack_from("<H", buf, offset)[0]
+    return 0
+
+def parse_gpu_metrics(buf):
+    """Parse amdgpu gpu_metrics (v1/v2) into (usage %, power W, temp C, freq MHz)."""
+    if len(buf) < 4:
+        return None
+    revision = buf[2]
+    if revision == 1:
+        return (_u16(buf, 16) / 100.0,   # average_gfx_activity, centipercent
+                _u16(buf, 22) / 1000.0,  # average_socket_power, mW
+                _u16(buf, 6) // 100,     # temperature_hotspot, 0.01 C
+                _u16(buf, 54))           # current_gfxclk, MHz
+    if revision == 2:
+        return (_u16(buf, 28) / 100.0,   # average_gfx_activity, centipercent
+                _u16(buf, 46) / 1000.0,  # average_gfx_power, mW
+                _u16(buf, 4) // 100,     # temperature_gfx, 0.01 C
+                _u16(buf, 64))           # average_gfxclk_frequency, MHz
+    return None
+
+def read_gpu_metrics():
+    # On the AM02 the iGPU is usually card1; prefer it, then fall back to others.
+    cards = ["card1", "card0"] + [f"card{i}" for i in range(2, 10)]
+    for card in cards:
+        path = f"/sys/class/drm/{card}/device/gpu_metrics"
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                buf = f.read()
+        except Exception:
+            continue
+        metrics = parse_gpu_metrics(buf)
+        if metrics is not None:
+            return metrics
+    return None
+
+def _get_gpu_stats_sysfs():
+    usage, power, temp, freq = 0.0, 0.0, 0, 0
     for dev in glob.glob("/sys/class/drm/card[0-9]/device"):
         uevent = os.path.join(dev, "uevent")
         if not os.path.exists(uevent) or "amdgpu" not in open(uevent).read():
@@ -193,15 +252,19 @@ def get_gpu_stats():
                         break
                     except Exception:
                         pass
-            cap_p = os.path.join(hw, "power1_cap")
-            if os.path.exists(cap_p):
-                try:
-                    c = int(open(cap_p).read().strip()) // 1_000_000
-                    if c > 0: cap_w = c
-                except Exception:
-                    pass
         break
-    return usage, power, cap_w, temp, freq
+    return usage, power, temp, freq
+
+def get_gpu_stats():
+    usage, power, temp, freq = _get_gpu_stats_sysfs()
+    metrics = read_gpu_metrics()
+    if metrics is not None:
+        m_usage, m_power, m_temp, m_freq = metrics
+        usage = m_usage
+        if m_power > 0: power = m_power
+        if m_temp > 0: temp = m_temp
+        if m_freq > 0: freq = m_freq
+    return usage, power, temp, freq
 
 def get_ram_gb():
     info = {}
@@ -213,16 +276,156 @@ def get_ram_gb():
     avail = info.get("MemAvailable", 0) / 1048576
     return max(0, round(total - avail)), total
 
-def get_net_bytes():
+def _unescape_mount(value):
+    return (value.replace("\\040", " ").replace("\\011", "\t")
+                 .replace("\\012", "\n").replace("\\134", "\\"))
+
+def get_disk_gb():
+    """Sum mounted data partitions, deduplicated by block device (like Windows)."""
+    gb = 1024 ** 3
+    mounts = []
+    try:
+        with open("/proc/mounts") as f:
+            mounts = f.readlines()
+    except Exception:
+        pass
+
+    seen = set()
+    total = used = 0
+    skip_fs = {"ntfs", "fuseblk", "vfat", "swap", "squashfs", "overlay", "tmpfs"}
+    for line in mounts:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        dev, mnt, fstype = parts[0], _unescape_mount(parts[1]), parts[2]
+        base = os.path.basename(dev)
+        if not (base.startswith("nvme") or base.startswith("sd") or
+                base.startswith("mmcblk") or base.startswith("vd")):
+            continue
+        if fstype in skip_fs:
+            continue
+        # ext* / xfs are usually data partitions, but /boot ones are not.
+        if fstype in ("ext2", "ext3", "ext4", "xfs") and mnt.startswith("/boot"):
+            continue
+        if dev in seen:
+            continue
+        seen.add(dev)
+        try:
+            st = os.statvfs(mnt)
+        except OSError:
+            continue
+        frsize = st.f_frsize
+        total += st.f_blocks * frsize
+        used += (st.f_blocks - st.f_bfree) * frsize
+
+    if total <= 0:
+        try:
+            du = shutil.disk_usage("/")
+            return int((du.used + gb // 2) // gb), int((du.total + gb // 2) // gb)
+        except Exception:
+            return 0, 0
+    return int((used + gb // 2) // gb), int((total + gb // 2) // gb)
+
+def _read_int(path):
+    with open(path) as f:
+        return int(f.read().strip())
+
+def get_net_iface():
+    """Pick the best physical, up interface; fall back to any non-loopback one."""
+    global _NET_IFACE
+    if _NET_IFACE:
+        base = os.path.join("/sys/class/net", _NET_IFACE)
+        if os.path.isdir(base):
+            try:
+                if open(os.path.join(base, "operstate")).read().strip() == "up":
+                    return _NET_IFACE
+            except Exception:
+                pass
+        _NET_IFACE = None
+
+    best = None
+    try:
+        names = os.listdir("/sys/class/net")
+    except OSError:
+        names = []
+    for name in names:
+        if name == "lo":
+            continue
+        base = os.path.join("/sys/class/net", name)
+        physical = os.path.exists(os.path.join(base, "device"))
+        try:
+            up = open(os.path.join(base, "operstate")).read().strip() == "up"
+        except Exception:
+            up = False
+        prio = 0 if physical and up else 1 if up else 2 if physical else 3
+        if best is None or prio < best[0]:
+            best = (prio, name)
+
+    if best:
+        _NET_IFACE = best[1]
+        return _NET_IFACE
+    return None
+
+def get_net_stats():
+    """Return (rx_bytes, tx_bytes, is_up) for one interface."""
+    iface = get_net_iface()
+    if iface:
+        base = os.path.join("/sys/class/net", iface)
+        try:
+            rx = _read_int(os.path.join(base, "statistics", "rx_bytes"))
+            tx = _read_int(os.path.join(base, "statistics", "tx_bytes"))
+            up = open(os.path.join(base, "operstate")).read().strip() == "up"
+            return rx, tx, 1 if up else 0
+        except Exception:
+            pass
+
+    # Fallback: sum all non-loopback interfaces (old behaviour).
     rx = tx = 0
-    with open("/proc/net/dev") as f:
-        for line in f.readlines()[2:]:
-            iface, data = line.split(":")
-            if iface.strip() == "lo": continue
-            cols = data.split()
-            rx += int(cols[0])
-            tx += int(cols[8])
-    return rx, tx
+    try:
+        with open("/proc/net/dev") as f:
+            for line in f.readlines()[2:]:
+                name, data = line.split(":")
+                if name.strip() == "lo":
+                    continue
+                cols = data.split()
+                rx += int(cols[0])
+                tx += int(cols[8])
+    except Exception:
+        pass
+    return rx, tx, 0
+
+def read_tdp_watts():
+    """Read the current STAPM limit via ryzenadj, if available."""
+    try:
+        out = subprocess.run(["ryzenadj", "-i"], capture_output=True, text=True, timeout=2.0)
+    except Exception:
+        return 0.0
+    if out.returncode != 0:
+        return 0.0
+    for key in ("STAPM LIMIT", "STAPM VALUE"):
+        for line in out.stdout.splitlines():
+            if key in line.upper():
+                for token in line.split():
+                    try:
+                        value = float(token)
+                    except ValueError:
+                        continue
+                    if 1.0 <= value <= 200.0:
+                        return value
+                for token in line.split():
+                    try:
+                        value = float(token)
+                    except ValueError:
+                        continue
+                    if 1000.0 <= value <= 200000.0:
+                        return value / 1000.0
+    return 0.0
+
+def tdp_mode_from_watts(watts):
+    if watts <= 0:
+        return 3  # Office / unknown
+    presets = ((45.0, 0), (40.0, 1), (30.0, 2), (20.0, 3))
+    return min(presets, key=lambda p: abs(p[0] - watts))[1]
 
 def build_packet(cmd, screen_en=None, share_bytes=None):
     d = bytearray(249)
@@ -235,20 +438,22 @@ def build_packet(cmd, screen_en=None, share_bytes=None):
     crc = zlib.crc32(d) & 0xffffffff
     return struct.pack("<I", crc) + d
 
-def build_share(cpu_pct, c_pwr, c_temp, c_freq, g_pct, g_pwr, g_temp, g_freq, ram_u, ram_t, ssd_u, ssd_t, fan_rpm, down_kbs, up_kbs, tdp_w, cur_tdp, os_name):
+def build_share(cpu_pct, c_pwr, c_temp, c_freq, g_pct, g_pwr, g_temp, g_freq,
+                ram_u, ram_t, ssd_u, ssd_t, fan_rpm, net_status, down_kbs, up_kbs,
+                tdp_mode, tdp_watts, os_name):
     b = bytearray(218)
     struct.pack_into("<ffii", b, 0x12, cpu_pct, c_pwr, c_temp, c_freq)
     struct.pack_into("<ffii", b, 0x22, g_pct, g_pwr, g_temp, g_freq)
     struct.pack_into("<iiiii", b, 0x32, ram_u, ram_t, ssd_u, ssd_t, fan_rpm)
-    struct.pack_into("<iii",  b, 0x46, 1, down_kbs, up_kbs)
-    struct.pack_into("<iif",  b, 0x52, 3, tdp_w, cur_tdp)
+    struct.pack_into("<iii",  b, 0x46, net_status, down_kbs, up_kbs)
+    struct.pack_into("<iif",  b, 0x52, tdp_mode, 0, tdp_watts)
     struct.pack_into("<ii",   b, 0x62, 80, 50)
     b[0x6a] = 1
     b[0x6b] = 0
     now = datetime.now()
     wday = (now.weekday() + 1) % 7
     struct.pack_into("<HBBBBBB", b, 0x6c, now.year, now.month, now.day, wday, now.hour, now.minute, now.second)
-    b[0x74] = 0
+    b[0x74] = 1
     b[0x75] = 1
     put_str(b, 0x76, 16, os_name)
     put_str(b, 0x86, 16, get_local_ip())
@@ -258,88 +463,377 @@ def build_share(cpu_pct, c_pwr, c_temp, c_freq, g_pct, g_pwr, g_temp, g_freq, ra
 
 def open_port():
     subprocess.run(["stty", "-F", PORT, "115200", "cs8", "-cstopb", "-parenb", "raw", "-echo", "clocal"], check=True)
-    return os.open(PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    fd = os.open(PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    try:
+        import termios
+        termios.tcflush(fd, termios.TCIOFLUSH)
+        bits = termios.TIOCM_DTR | termios.TIOCM_RTS
+        fcntl.ioctl(fd, getattr(termios, "TIOCMBIS", 0x5416), struct.pack("I", bits))
+    except Exception:
+        pass
+    return fd
+
+def close_port(fd):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+def drain_input(fd):
+    while True:
+        try:
+            readable = select.select([fd], [], [], 0)[0]
+        except (OSError, ValueError):
+            return
+        if not readable:
+            return
+        try:
+            if not os.read(fd, 1024):
+                return
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            return
+
+def read_response(fd, timeout):
+    """Read exactly RESP_LEN bytes, tolerating partial reads."""
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while len(buf) < RESP_LEN:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            readable = select.select([fd], [], [], remaining)[0]
+        except (OSError, ValueError):
+            break
+        if not readable:
+            break
+        try:
+            chunk = os.read(fd, RESP_LEN - len(buf))
+        except (BlockingIOError, InterruptedError):
+            continue
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf) if len(buf) == RESP_LEN else None
+
+def parse_response(buf):
+    return {
+        "crc": struct.unpack_from("<I", buf, 0)[0],
+        "cmd": buf[4],
+        "sub_cmd": struct.unpack_from("<I", buf, 20)[0],
+        "sub_param": struct.unpack_from("<I", buf, 24)[0],
+        "status": buf[28],
+    }
+
+def send_normal(fd, screen_en):
+    os.write(fd, build_packet(2, screen_en))
+    time.sleep(0.2)
+
+def handshake(fd, screen_en=True):
+    """Send OnConnect, validate the 29-byte echo, and sync the screen state."""
+    drain_input(fd)
+    for attempt in range(3):
+        frame = build_packet(1)
+        sent_crc = struct.unpack_from("<I", frame, 0)[0]
+        os.write(fd, frame)
+        resp = read_response(fd, 3.5 if attempt == 0 else 0.75)
+        if resp:
+            parsed = parse_response(resp)
+            if parsed["crc"] == sent_crc and parsed["cmd"] == 1:
+                send_normal(fd, screen_en)
+                return True
+        time.sleep(0.3)
+
+    # Firmware did not answer: keep the legacy fire-and-forget behaviour.
+    send_normal(fd, screen_en)
+    return False
 
 def send_screen(fd, screen_en):
-    while select.select([fd], [], [], 0.05)[0]:
-        os.read(fd, 1024)
+    drain_input(fd)
     os.write(fd, build_packet(1))
     time.sleep(0.3)
     os.write(fd, build_packet(2, screen_en))
     time.sleep(0.2)
-
-def handshake(fd):
-    send_screen(fd, True)
 
 def control_screen(screen_en):
     fd = open_port()
     try:
         send_screen(fd, screen_en)
     finally:
-        os.close(fd)
+        close_port(fd)
+
+def create_socket():
+    path = SOCKET_PATH
+    if os.path.exists(path):
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(0.2)
+        try:
+            probe.connect(path)
+        except (ConnectionRefusedError, FileNotFoundError):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        except OSError as e:
+            raise RuntimeError(f"socket {path} exists but is not accepting connections: {e}")
+        else:
+            raise RuntimeError("am02-monitor daemon is already running")
+        finally:
+            probe.close()
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(path)
+    os.chmod(path, 0o660)
+    sock.listen(5)
+    sock.setblocking(False)
+    return sock
+
+def recv_command(conn):
+    conn.settimeout(0.5)
+    data = b""
+    while b"\n" not in data and len(data) < 4096:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    line = data.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+    if not line:
+        return {}
+    try:
+        return json.loads(line)
+    except ValueError:
+        return {"op": line}
+
+def request_daemon(op):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(2.0)
+    try:
+        sock.connect(SOCKET_PATH)
+        sock.sendall((json.dumps({"op": op}) + "\n").encode("utf-8"))
+        data = b""
+        while b"\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        sock.close()
+    line = data.split(b"\n", 1)[0]
+    return json.loads(line.decode("utf-8")) if line else {}
 
 def run_daemon():
-    fd = open_port()
-    handshake(fd)
+    try:
+        sock = create_socket()
+    except RuntimeError as e:
+        print(f"am02-monitor: {e}", file=sys.stderr)
+        return
+    except OSError as e:
+        print(f"am02-monitor: cannot create socket {SOCKET_PATH}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    fd = None
+    screen_enabled = True
+    try:
+        fd = open_port()
+        handshake(fd, screen_enabled)
+    except Exception as e:
+        print(f"am02-monitor: cannot open {PORT}: {e}", file=sys.stderr, flush=True)
+        if fd is not None:
+            close_port(fd)
+            fd = None
 
     os_name = get_os_name()
     prev_idle, prev_total = read_cpu_times()
     prev_uj, max_uj = read_rapl_uj()
-    prev_rx, prev_tx = get_net_bytes()
+    prev_rx, prev_tx, _ = get_net_stats()
     prev_t = boot_time()
+    tdp_watts = 0.0
+    tdp_mode = 3
+    tdp_checked = 0.0
 
-    while True:
-        time.sleep(1.0)
-        now_t = boot_time()
-        dt = max(0.1, now_t - prev_t)
-        prev_t = now_t
+    def apply_op(op):
+        nonlocal fd, screen_enabled
+        if op in ("on", "off"):
+            enabled = op == "on"
+            screen_enabled = enabled
+            if fd is not None:
+                try:
+                    send_screen(fd, enabled)
+                except OSError as e:
+                    close_port(fd)
+                    fd = None
+                    return {"ok": False, "error": f"serial error: {e}"}
+            return {"ok": True, "screen": screen_enabled}
+        if op == "status":
+            return {"ok": True, "screen": screen_enabled, "port": fd is not None}
+        return {"ok": False, "error": f"unknown op: {op}"}
 
-        # After suspend/resume the display loses its state, so re-sync it.
-        if dt > 5.0:
-            handshake(fd)
-            dt = 1.0
+    def handle_conn(conn):
+        try:
+            cmd = recv_command(conn)
+            reply = apply_op(str(cmd.get("op", "")))
+        except Exception as e:
+            reply = {"ok": False, "error": str(e)}
+        try:
+            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
 
-        idle, total = read_cpu_times()
-        d_total = max(1, total - prev_total)
-        cpu_pct = round(100.0 * (1.0 - (idle - prev_idle) / d_total), 1)
-        prev_idle, prev_total = idle, total
+    def stop(_signum, _frame):
+        raise SystemExit(0)
 
-        g_pct, g_pwr, cap_w, g_temp, g_freq = get_gpu_stats()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
 
-        cur_uj, _ = read_rapl_uj()
-        if prev_uj is not None and cur_uj is not None:
-            diff = cur_uj - prev_uj
-            if diff < 0 and max_uj > 0: diff += max_uj
-            cpu_pwr = round(max(0.0, diff / 1_000_000.0 / dt), 1)
-            prev_uj = cur_uj
-        else:
-            cpu_pwr = g_pwr
-        cur_tdp = g_pwr if g_pwr > 0 else cpu_pwr
-        rx, tx = get_net_bytes()
-        down_kbs = int((rx - prev_rx) / 1024 / dt)
-        up_kbs = int((tx - prev_tx) / 1024 / dt)
-        prev_rx, prev_tx = rx, tx
-        ram_u, ram_t = get_ram_gb()
-        du = shutil.disk_usage("/")
-        ssd_t = round(du.total / (1024 ** 3))
-        ssd_u = round(du.used / (1024 ** 3))
-        share = build_share(
-            cpu_pct, cpu_pwr, get_cpu_temp(), get_cpu_freq(),
-            g_pct, g_pwr, g_temp, g_freq,
-            ram_u, ram_t, ssd_u, ssd_t, get_fan_rpm(),
-            down_kbs, up_kbs, cap_w, cur_tdp, os_name
-        )
-        os.write(fd, build_packet(2, None, share))
-        while select.select([fd], [], [], 0.01)[0]:
-            os.read(fd, 512)
+    try:
+        while True:
+            try:
+                readable = select.select([sock], [], [], 1.0)[0]
+            except InterruptedError:
+                continue
+            if readable:
+                for _ in range(16):
+                    try:
+                        conn, _ = sock.accept()
+                    except (BlockingIOError, OSError):
+                        break
+                    handle_conn(conn)
+
+            now_t = boot_time()
+            dt = max(0.1, now_t - prev_t)
+            prev_t = now_t
+
+            # After suspend/resume the display loses its state, so re-sync it.
+            if dt > 5.0:
+                if fd is not None:
+                    try:
+                        handshake(fd, screen_enabled)
+                    except OSError as e:
+                        print(f"am02-monitor: re-handshake failed: {e}", file=sys.stderr, flush=True)
+                        close_port(fd)
+                        fd = None
+                # Avoid a rate spike from counters collected before suspend.
+                try:
+                    prev_idle, prev_total = read_cpu_times()
+                    prev_uj, max_uj = read_rapl_uj()
+                    prev_rx, prev_tx, _ = get_net_stats()
+                except Exception:
+                    pass
+                dt = 1.0
+
+            if fd is None:
+                try:
+                    fd = open_port()
+                    handshake(fd, screen_enabled)
+                except Exception as e:
+                    print(f"am02-monitor: serial reconnect failed: {e}", file=sys.stderr, flush=True)
+                    time.sleep(1.0)
+                    continue
+
+            idle, total = read_cpu_times()
+            d_total = max(1, total - prev_total)
+            cpu_pct = round(100.0 * (1.0 - (idle - prev_idle) / d_total), 1)
+            prev_idle, prev_total = idle, total
+
+            g_pct, g_pwr, g_temp, g_freq = get_gpu_stats()
+
+            cur_uj, _ = read_rapl_uj()
+            if prev_uj is not None and cur_uj is not None:
+                diff = cur_uj - prev_uj
+                if diff < 0 and max_uj > 0: diff += max_uj
+                cpu_pwr = round(max(0.0, diff / 1_000_000.0 / dt), 1)
+                prev_uj = cur_uj
+            else:
+                cpu_pwr = g_pwr
+
+            rx, tx, net_status = get_net_stats()
+            down_kbs = max(0, int((rx - prev_rx) / 1024 / dt))
+            up_kbs = max(0, int((tx - prev_tx) / 1024 / dt))
+            prev_rx, prev_tx = rx, tx
+
+            ram_u, ram_t = get_ram_gb()
+            ssd_u, ssd_t = get_disk_gb()
+
+            if now_t - tdp_checked >= 10.0:
+                watts = read_tdp_watts()
+                if watts > 0:
+                    tdp_watts = watts
+                tdp_checked = now_t
+            tdp_mode = tdp_mode_from_watts(tdp_watts)
+
+            share = build_share(
+                cpu_pct, cpu_pwr, get_cpu_temp(), get_cpu_freq(),
+                g_pct, g_pwr, g_temp, g_freq,
+                ram_u, ram_t, ssd_u, ssd_t, get_fan_rpm(),
+                net_status, down_kbs, up_kbs, tdp_mode, tdp_watts, os_name
+            )
+
+            if screen_enabled:
+                try:
+                    os.write(fd, build_packet(2, None, share))
+                except OSError as e:
+                    print(f"am02-monitor: serial write failed: {e}", file=sys.stderr, flush=True)
+                    close_port(fd)
+                    fd = None
+                    continue
+
+                resp = read_response(fd, 0.3)
+                if resp:
+                    parsed = parse_response(resp)
+                    if parsed["sub_cmd"] in (1, 2):
+                        print(f"am02-monitor: screen command sub_cmd={parsed['sub_cmd']} "
+                              f"sub_param={parsed['sub_param']}", file=sys.stderr, flush=True)
+    finally:
+        if fd is not None:
+            close_port(fd)
+        try:
+            sock.close()
+        except OSError:
+            pass
+        try:
+            os.unlink(SOCKET_PATH)
+        except OSError:
+            pass
 
 def main():
     if len(sys.argv) > 1:
         arg = sys.argv[1].lower()
-        if arg in ("on", "off"):
-            control_screen(arg == "on")
+        if arg in ("on", "off", "status"):
+            try:
+                reply = request_daemon(arg)
+            except (FileNotFoundError, ConnectionRefusedError):
+                if arg == "status":
+                    print("daemon: not running")
+                    sys.exit(1)
+                # No daemon (or a stale socket): control the serial port directly.
+                try:
+                    control_screen(arg == "on")
+                except Exception as e:
+                    print(f"am02-monitor: {e}", file=sys.stderr)
+                    sys.exit(1)
+                return
+            except (OSError, ValueError) as e:
+                print(f"am02-monitor: daemon not responding: {e}", file=sys.stderr)
+                sys.exit(1)
+
+            if not reply.get("ok"):
+                print(f"am02-monitor: {reply.get('error', 'unknown error')}", file=sys.stderr)
+                sys.exit(1)
+            if arg == "status":
+                state = "on" if reply.get("screen") else "off"
+                port = "connected" if reply.get("port") else "reconnecting"
+                print(f"screen: {state} (serial: {port})")
             return
-        print("Usage: am02-monitor [on|off]", file=sys.stderr)
+        print("Usage: am02-monitor [on|off|status]", file=sys.stderr)
         sys.exit(1)
     run_daemon()
 
