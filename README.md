@@ -14,8 +14,11 @@ Zero-dependency Python 3 service and CLI tool to drive the 4-inch front subscree
 ```bash
 git clone https://github.com/secondhandpain/ayaneo-am02-linux-screen.git
 cd ayaneo-am02-linux-screen
+chmod +x install.sh uninstall.sh
 sudo ./install.sh
 ```
+
+If you downloaded the repository as a ZIP (e.g. on Windows), file permissions are not preserved. In that case either make the scripts executable with `chmod +x install.sh uninstall.sh am02-monitor.py am02-screen.py` or run them via `bash`, e.g. `sudo bash install.sh`.
 
 During installation the script tries to load the `it87` kernel module (also with `ignore_resource_conflict=1` if needed) and persists it in `/etc/modules-load.d/am02-it87.conf`, so fan RPM is read through hwmon without touching `/dev/port`.
 
@@ -46,6 +49,7 @@ sudo systemctl start am02-monitor
 
 ## Uninstall
 ```bash
+chmod +x uninstall.sh   # if not already executable
 sudo ./uninstall.sh
 ```
 
