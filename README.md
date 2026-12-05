@@ -7,53 +7,56 @@ Zero-dependency Python 3 service and CLI tool to drive the 4-inch front subscree
 - **CPU Telemetry:** Usage %, Package Power (W via RAPL), Temperature (°C), Frequency (MHz)
 - **AMD Radeon iGPU Telemetry:** Usage %, Power (W), Temperature (°C), SCLK Frequency (MHz)
 - **Fan Speed (RPM):** via the `it87` hwmon driver when available *(works with Secure Boot enabled)*, falling back to a direct ITE Super I/O tachometer read via `/dev/port` *(requires Secure Boot disabled)*
-- **System & Network:** RAM usage, Root SSD usage, Network RX/TX speed, Local IP, Uptime, and Linux Kernel version
-- **Power Control CLI:** Turn the display on or off anytime (`sudo am02-monitor off` / `on`)
+- **System & Network:** RAM usage, disk usage (all mounted data partitions), Network RX/TX speed, Local IP, Uptime, and Linux Kernel version
+- **Power Control CLI:** Turn the display on or off anytime (`sudo am02-monitor off` / `on` / `status`)
 
 ## Installation
 ```bash
-git clone https://github.com/secondhandpain/ayaneo-am02-linux-screen.git
-cd ayaneo-am02-linux-screen
+git clone https://github.com/secondhandpain/ayaneo-am02-linux-monitor.git
+cd ayaneo-am02-linux-monitor
 chmod +x install.sh uninstall.sh
 sudo ./install.sh
 ```
 
-During installation the script tries to load the `it87` kernel module (also with `ignore_resource_conflict=1` if needed) and persists it in `/etc/modules-load.d/am02-it87.conf`, so fan RPM is read through hwmon without touching `/dev/port`.
+The installer checks that `/dev/ttyS0` exists (override with `AM02_SKIP_HWCHECK=1`) and tries to load the `it87` kernel module with `force_id=0x8620` for the AM02's IT8620E chip (plus `ignore_resource_conflict=1` if needed). The working options are persisted in `/etc/modules-load.d/am02-it87.conf` and `/etc/modprobe.d/am02-it87.conf`, so fan RPM is read through hwmon without touching `/dev/port`.
 
 ## Fan Speed & Secure Boot
 Fan RPM can be read in two ways:
 
-1. **`it87` hwmon driver (preferred):** works with **Secure Boot enabled**. The installer loads the module automatically and makes it load on boot. The daemon prefers a fan channel with non-zero RPM.
+1. **`it87` hwmon driver (preferred):** works with **Secure Boot enabled**. The installer loads the module automatically with `force_id=0x8620` (IT8620E) and makes it load on boot. The daemon prefers a fan channel with non-zero RPM.
 2. **Direct `/dev/port` access (fallback):** used only if the `it87` module is unavailable. It talks straight to the ITE Super I/O chip, so **Secure Boot must be disabled** (and `/dev/port` must be accessible).
 
 You can check which path is active with:
 ```bash
-cat /sys/class/hwmon/hwmon*/name | grep -i it87   # module is bound
+cat /sys/class/hwmon/hwmon*/name | grep -iE 'it86|it87'   # module is bound
 grep . /sys/class/hwmon/hwmon*/fan*_input        # fan RPM values
 ```
 
 If the module is missing on your kernel, install your distro's `it87`/`dkms` package or keep Secure Boot disabled to use the fallback.
 
 ## Manual Screen Control
-`am02-monitor` is both the telemetry daemon and the screen-control CLI. With `on`/`off` it sends a single command and exits; without arguments it runs the daemon (that is what systemd starts).
+`am02-monitor` is both the telemetry daemon and the screen-control CLI. The daemon owns `/dev/ttyS0`; `on`/`off`/`status` talk to it over the Unix socket `/run/am02-monitor.sock`. If the daemon is not running, `on`/`off` fall back to direct serial access.
 
 ```bash
-# Disable screen (stop telemetry service first if you want it to stay off)
-sudo systemctl stop am02-monitor
+# Turn the display off/on while telemetry keeps running
 sudo am02-monitor off
-
-# Re-enable screen & telemetry
 sudo am02-monitor on
-sudo systemctl start am02-monitor
+
+# Check the current state
+sudo am02-monitor status
 ```
 
 ## Uninstall
 ```bash
-chmod +x uninstall.sh   # if not already executable
+chmod +x uninstall.sh
 sudo ./uninstall.sh
 ```
 
-This also removes the `it87` module-load config (`/etc/modules-load.d/am02-it87.conf` and `/etc/modprobe.d/am02-it87.conf`); the module stays loaded until the next reboot.
+This also removes the `it87` module-load config (`/etc/modules-load.d/am02-it87.conf` and `/etc/modprobe.d/am02-it87.conf`) and the runtime socket; the module stays loaded until the next reboot.
+
+## Notes
+- The daemon validates the screen's 29-byte responses, re-handshakes after suspend/resume, and reconnects if the serial port fails.
+- TDP mode/limit fields are read from `ryzenadj -i` when it is installed; otherwise they stay at 0 W / Office. Screen touch `Set`/`Reset` commands are parsed and logged but TDP is not changed.
 
 ## Credits
-Serial frame layout and ITE Super I/O register offsets based on reverse-engineering work in [HHHHHarris/ayalite](https://github.com/HHHHHarris/ayalite) and [renyuanluo-cloud/am02-reverse](https://github.com/renyuanluo-cloud/am02-reverse).
+Serial frame layout, 29-byte response format, `gpu_metrics` layout, and ITE Super I/O details are based on reverse-engineering work in [HHHHHarris/ayalite](https://github.com/HHHHHarris/ayalite) and [renyuanluo-cloud/am02-reverse](https://github.com/renyuanluo-cloud/am02-reverse).
