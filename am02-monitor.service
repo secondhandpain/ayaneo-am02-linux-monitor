@@ -4,6 +4,7 @@ After=multi-user.target
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/am02-monitor.conf
 ExecStart=/usr/local/bin/am02-monitor
 Restart=on-failure
 RestartSec=3
