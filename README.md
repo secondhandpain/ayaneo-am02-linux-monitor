@@ -12,7 +12,7 @@ Zero-dependency Python 3 service and CLI tool to drive the 4-inch front subscree
 
 ## Installation
 ```bash
-git clone https://github.com<YOUR_USERNAME>/ayaneo-am02-linux-screen.git
+git clone https://github.com/secondhandpain/ayaneo-am02-linux-screen.git
 cd ayaneo-am02-linux-screen
 sudo ./install.sh
 ```
