@@ -394,31 +394,110 @@ def get_net_stats():
         pass
     return rx, tx, 0
 
-def read_tdp_watts():
-    """Read the current STAPM limit via ryzenadj, if available."""
+def _read_int_file(path):
     try:
-        out = subprocess.run(["ryzenadj", "-i"], capture_output=True, text=True, timeout=2.0)
+        with open(path) as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+def _plausible_tdp(watts):
+    return watts if 5.0 <= watts <= 150.0 else 0.0
+
+def _tdp_from_env():
+    raw = os.environ.get("AM02_TDP_WATTS", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return _plausible_tdp(float(raw))
+    except ValueError:
+        return 0.0
+
+def _tdp_from_ryzenadj():
+    exe = shutil.which("ryzenadj")
+    if not exe:
+        return 0.0
+    try:
+        out = subprocess.run([exe, "-i"], capture_output=True, text=True, timeout=2.0)
     except Exception:
         return 0.0
     if out.returncode != 0:
         return 0.0
     for key in ("STAPM LIMIT", "STAPM VALUE"):
         for line in out.stdout.splitlines():
-            if key in line.upper():
-                for token in line.split():
-                    try:
-                        value = float(token)
-                    except ValueError:
-                        continue
-                    if 1.0 <= value <= 200.0:
-                        return value
-                for token in line.split():
-                    try:
-                        value = float(token)
-                    except ValueError:
-                        continue
-                    if 1000.0 <= value <= 200000.0:
-                        return value / 1000.0
+            if key not in line.upper():
+                continue
+            tokens = re.findall(r"-?\d+(?:\.\d+)?", line)
+            # Prefer a watt value (45.000), then a milliwatt value (45000).
+            for token in tokens:
+                try:
+                    value = float(token)
+                except ValueError:
+                    continue
+                if 5.0 <= value <= 150.0:
+                    return value
+            for token in tokens:
+                try:
+                    value = float(token)
+                except ValueError:
+                    continue
+                if 5000.0 <= value <= 150000.0:
+                    return value / 1000.0
+    return 0.0
+
+def _tdp_from_rapl():
+    """Read a package power limit from the RAPL powercap interface (microwatts)."""
+    try:
+        names = os.listdir("/sys/class/powercap")
+    except Exception:
+        return 0.0
+
+    def rank(name):
+        # Package domain first, then any other RAPL domain.
+        return (0 if name in ("intel-rapl:0", "intel-rapl") else 1, name)
+
+    for name in sorted((n for n in names if "rapl" in n and n.count(":") <= 1), key=rank):
+        base = os.path.join("/sys/class/powercap", name)
+        for fname in ("constraint_0_power_limit_uw", "constraint_1_power_limit_uw"):
+            uw = _read_int_file(os.path.join(base, fname))
+            if not uw:
+                continue
+            watts = _plausible_tdp(uw / 1_000_000.0)
+            if watts:
+                return watts
+    return 0.0
+
+def _tdp_from_hwmon():
+    """Read power1_cap from hwmon (microwatts); amdgpu/APU exposes the SoC limit."""
+    best = None
+    for hw in glob.glob("/sys/class/hwmon/hwmon*"):
+        name = ""
+        try:
+            with open(os.path.join(hw, "name")) as f:
+                name = f.read().strip().lower()
+        except Exception:
+            pass
+        for fname in ("power1_cap", "power1_cap_default"):
+            uw = _read_int_file(os.path.join(hw, fname))
+            if not uw:
+                continue
+            watts = _plausible_tdp(uw / 1_000_000.0)
+            if not watts:
+                continue
+            prio = 0 if name.startswith("amdgpu") else 1
+            if best is None or (prio, watts) < best:
+                best = (prio, watts)
+    return best[1] if best else 0.0
+
+def read_tdp_watts():
+    """Best-effort TDP/STAPM limit in watts, without extra dependencies.
+
+    Order: explicit override -> ryzenadj (if installed) -> RAPL -> hwmon.
+    """
+    for source in (_tdp_from_env, _tdp_from_ryzenadj, _tdp_from_rapl, _tdp_from_hwmon):
+        watts = source()
+        if watts:
+            return watts
     return 0.0
 
 def tdp_mode_from_watts(watts):
@@ -651,9 +730,9 @@ def run_daemon():
     prev_uj, max_uj = read_rapl_uj()
     prev_rx, prev_tx, _ = get_net_stats()
     prev_t = boot_time()
-    tdp_watts = 0.0
-    tdp_mode = 3
-    tdp_checked = 0.0
+    tdp_watts = read_tdp_watts()
+    tdp_mode = tdp_mode_from_watts(tdp_watts)
+    tdp_checked = prev_t
 
     def apply_op(op):
         nonlocal fd, screen_enabled
@@ -669,7 +748,8 @@ def run_daemon():
                     return {"ok": False, "error": f"serial error: {e}"}
             return {"ok": True, "screen": screen_enabled}
         if op == "status":
-            return {"ok": True, "screen": screen_enabled, "port": fd is not None}
+            return {"ok": True, "screen": screen_enabled, "port": fd is not None,
+                    "tdp": round(tdp_watts, 1)}
         return {"ok": False, "error": f"unknown op: {op}"}
 
     def handle_conn(conn):
@@ -832,6 +912,9 @@ def main():
                 state = "on" if reply.get("screen") else "off"
                 port = "connected" if reply.get("port") else "reconnecting"
                 print(f"screen: {state} (serial: {port})")
+                tdp = reply.get("tdp")
+                if tdp:
+                    print(f"tdp: {tdp:g} W")
             return
         print("Usage: am02-monitor [on|off|status]", file=sys.stderr)
         sys.exit(1)
