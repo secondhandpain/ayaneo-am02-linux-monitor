@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, time, zlib, struct, select, subprocess, shutil, glob, re, socket, fcntl
+import os, sys, time, zlib, struct, select, subprocess, shutil, glob, re, socket, fcntl
 from datetime import datetime
 
 PORT = "/dev/ttyS0"
@@ -256,17 +256,30 @@ def build_share(cpu_pct, c_pwr, c_temp, c_freq, g_pct, g_pwr, g_temp, g_freq, ra
     put_str(b, 0xb6, 12, get_kernel_str())
     return b
 
-def handshake(fd):
+def open_port():
+    subprocess.run(["stty", "-F", PORT, "115200", "cs8", "-cstopb", "-parenb", "raw", "-echo", "clocal"], check=True)
+    return os.open(PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+
+def send_screen(fd, screen_en):
     while select.select([fd], [], [], 0.05)[0]:
         os.read(fd, 1024)
     os.write(fd, build_packet(1))
     time.sleep(0.3)
-    os.write(fd, build_packet(2, True))
+    os.write(fd, build_packet(2, screen_en))
     time.sleep(0.2)
 
-def main():
-    subprocess.run(["stty", "-F", PORT, "115200", "cs8", "-cstopb", "-parenb", "raw", "-echo", "clocal"], check=True)
-    fd = os.open(PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+def handshake(fd):
+    send_screen(fd, True)
+
+def control_screen(screen_en):
+    fd = open_port()
+    try:
+        send_screen(fd, screen_en)
+    finally:
+        os.close(fd)
+
+def run_daemon():
+    fd = open_port()
     handshake(fd)
 
     os_name = get_os_name()
@@ -319,6 +332,16 @@ def main():
         os.write(fd, build_packet(2, None, share))
         while select.select([fd], [], [], 0.01)[0]:
             os.read(fd, 512)
+
+def main():
+    if len(sys.argv) > 1:
+        arg = sys.argv[1].lower()
+        if arg in ("on", "off"):
+            control_screen(arg == "on")
+            return
+        print("Usage: am02-monitor [on|off]", file=sys.stderr)
+        sys.exit(1)
+    run_daemon()
 
 if __name__ == "__main__":
     main()
