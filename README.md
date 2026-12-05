@@ -18,8 +18,6 @@ chmod +x install.sh uninstall.sh
 sudo ./install.sh
 ```
 
-If you downloaded the repository as a ZIP (e.g. on Windows), file permissions are not preserved. In that case either make the scripts executable with `chmod +x install.sh uninstall.sh am02-monitor.py` or run them via `bash`, e.g. `sudo bash install.sh`.
-
 During installation the script tries to load the `it87` kernel module (also with `ignore_resource_conflict=1` if needed) and persists it in `/etc/modules-load.d/am02-it87.conf`, so fan RPM is read through hwmon without touching `/dev/port`.
 
 ## Fan Speed & Secure Boot
