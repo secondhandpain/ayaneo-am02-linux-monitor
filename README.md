@@ -8,7 +8,7 @@ Zero-dependency Python 3 service and CLI tool to drive the 4-inch front subscree
 - **AMD Radeon iGPU Telemetry:** Usage %, Power (W), Temperature (°C), SCLK Frequency (MHz)
 - **Fan Speed (RPM):** via the `it87` hwmon driver when available *(works with Secure Boot enabled)*, falling back to a direct ITE Super I/O tachometer read via `/dev/port` *(requires Secure Boot disabled)*
 - **System & Network:** RAM usage, Root SSD usage, Network RX/TX speed, Local IP, Uptime, and Linux Kernel version
-- **Power Control CLI:** Turn the display on or off anytime (`sudo am02-screen off` / `on`)
+- **Power Control CLI:** Turn the display on or off anytime (`sudo am02-monitor off` / `on`)
 
 ## Installation
 ```bash
@@ -18,7 +18,7 @@ chmod +x install.sh uninstall.sh
 sudo ./install.sh
 ```
 
-If you downloaded the repository as a ZIP (e.g. on Windows), file permissions are not preserved. In that case either make the scripts executable with `chmod +x install.sh uninstall.sh am02-monitor.py am02-screen.py` or run them via `bash`, e.g. `sudo bash install.sh`.
+If you downloaded the repository as a ZIP (e.g. on Windows), file permissions are not preserved. In that case either make the scripts executable with `chmod +x install.sh uninstall.sh am02-monitor.py` or run them via `bash`, e.g. `sudo bash install.sh`.
 
 During installation the script tries to load the `it87` kernel module (also with `ignore_resource_conflict=1` if needed) and persists it in `/etc/modules-load.d/am02-it87.conf`, so fan RPM is read through hwmon without touching `/dev/port`.
 
@@ -37,13 +37,15 @@ grep . /sys/class/hwmon/hwmon*/fan*_input        # fan RPM values
 If the module is missing on your kernel, install your distro's `it87`/`dkms` package or keep Secure Boot disabled to use the fallback.
 
 ## Manual Screen Control
+`am02-monitor` is both the telemetry daemon and the screen-control CLI. With `on`/`off` it sends a single command and exits; without arguments it runs the daemon (that is what systemd starts).
+
 ```bash
 # Disable screen (stop telemetry service first if you want it to stay off)
 sudo systemctl stop am02-monitor
-sudo am02-screen off
+sudo am02-monitor off
 
 # Re-enable screen & telemetry
-sudo am02-screen on
+sudo am02-monitor on
 sudo systemctl start am02-monitor
 ```
 
