@@ -92,7 +92,7 @@ chmod +x uninstall.sh
 sudo ./uninstall.sh
 ```
 
-This also removes the installer's `it87` config (`/etc/modules-load.d/am02-it87.conf` and `/etc/modprobe.d/am02-it87.conf`) and the runtime socket; manually created `it87.conf` files are left untouched. The module stays loaded until the next reboot.
+This also removes both the installer's `it87` config (`/etc/modules-load.d/am02-it87.conf` and `/etc/modprobe.d/am02-it87.conf`) and the manual `it87.conf` files, plus the runtime socket; the module stays loaded until the next reboot.
 
 ## Notes
 - The daemon validates the screen's 29-byte responses, re-handshakes after suspend/resume, and reconnects if the serial port fails.
