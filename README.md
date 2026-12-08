@@ -18,12 +18,12 @@ chmod +x install.sh uninstall.sh
 sudo ./install.sh
 ```
 
-The installer checks that `/dev/ttyS0` exists (override with `AM02_SKIP_HWCHECK=1`) and tries to load the `it87` kernel module with `force_id=0x8620` for the AM02's IT8620E chip (plus `ignore_resource_conflict=1` if needed). The working options are persisted in `/etc/modules-load.d/am02-it87.conf` and `/etc/modprobe.d/am02-it87.conf`, so fan RPM is read through hwmon without touching `/dev/port`.
+The installer checks that `/dev/ttyS0` exists (override with `AM02_SKIP_HWCHECK=1`) and tries to load the `it87` kernel module with `force_id=0x8628` (empirically confirmed on the AM02), falling back to `force_id=0x8620` (IT8620E), plus `ignore_resource_conflict=1` if needed. The working options are persisted in `/etc/modules-load.d/am02-it87.conf` and `/etc/modprobe.d/am02-it87.conf`, so fan RPM is read through hwmon without touching `/dev/port`.
 
 ## Fan Speed & Secure Boot
 Fan RPM can be read in two ways:
 
-1. **`it87` hwmon driver (preferred):** works with **Secure Boot enabled**. The installer loads the module automatically with `force_id=0x8620` (IT8620E) and makes it load on boot. The daemon prefers a fan channel with non-zero RPM.
+1. **`it87` hwmon driver (preferred):** works with **Secure Boot enabled**. The installer loads the module automatically with `force_id=0x8628` (or `0x8620` on other revisions) and makes it load on boot. The daemon prefers a fan channel with non-zero RPM.
 2. **Direct `/dev/port` access (fallback):** used only if the `it87` module is unavailable. It talks straight to the ITE Super I/O chip, so **Secure Boot must be disabled** (and `/dev/port` must be accessible).
 
 You can check which path is active with:
@@ -33,6 +33,44 @@ grep . /sys/class/hwmon/hwmon*/fan*_input        # fan RPM values
 ```
 
 If the module is missing on your kernel, install your distro's `it87`/`dkms` package or keep Secure Boot disabled to use the fallback.
+
+## Manual `it87` setup (fan RPM)
+
+If `grep . /sys/class/hwmon/hwmon*/fan*_input` shows nothing (or fan RPM stays at 0), the `it87` driver did not bind to the Super I/O chip. On the AM02 the empirically confirmed module option is `force_id=0x8628`; some board revisions and references use `0x8620` (IT8620E).
+
+Create the module option and load the driver on boot:
+
+```bash
+echo "options it87 force_id=0x8628" | sudo tee /etc/modprobe.d/it87.conf
+echo "it87" | sudo tee /etc/modules-load.d/it87.conf
+```
+
+Apply it immediately by reloading the module (or just reboot):
+
+```bash
+sudo modprobe -r it87 2>/dev/null || true
+sudo modprobe it87
+```
+
+Verify that hwmon sees the chip and the fans:
+
+```bash
+cat /sys/class/hwmon/hwmon*/name | grep -iE 'it86|it87'
+grep . /sys/class/hwmon/hwmon*/fan*_input
+```
+
+If `0x8628` does not bind, try `0x8620` or add `ignore_resource_conflict=1`:
+
+```bash
+echo "options it87 force_id=0x8620 ignore_resource_conflict=1" | sudo tee /etc/modprobe.d/it87.conf
+sudo modprobe -r it87 2>/dev/null || true
+sudo modprobe it87
+```
+
+Notes:
+- The installer writes its own `/etc/modprobe.d/am02-it87.conf` and `/etc/modules-load.d/am02-it87.conf`. If you also use the manual `it87.conf` files above, keep only one set to avoid conflicting `options it87` lines.
+- With Secure Boot enabled, the `it87` module must be signed by your distribution (or signed by you). If it refuses to load, check `dmesg | grep -i it87` and your distro's `it87`/DKMS package.
+- To undo the manual setup: `sudo rm -f /etc/modprobe.d/it87.conf /etc/modules-load.d/it87.conf`.
 
 ## Manual Screen Control
 `am02-monitor` is both the telemetry daemon and the screen-control CLI. The daemon owns `/dev/ttyS0`; `on`/`off`/`status` talk to it over the Unix socket `/run/am02-monitor.sock`. If the daemon is not running, `on`/`off` fall back to direct serial access.
@@ -54,7 +92,7 @@ chmod +x uninstall.sh
 sudo ./uninstall.sh
 ```
 
-This also removes the `it87` module-load config (`/etc/modules-load.d/am02-it87.conf` and `/etc/modprobe.d/am02-it87.conf`) and the runtime socket; the module stays loaded until the next reboot.
+This also removes the installer's `it87` config (`/etc/modules-load.d/am02-it87.conf` and `/etc/modprobe.d/am02-it87.conf`) and the runtime socket; manually created `it87.conf` files are left untouched. The module stays loaded until the next reboot.
 
 ## Notes
 - The daemon validates the screen's 29-byte responses, re-handshakes after suspend/resume, and reconnects if the serial port fails.
