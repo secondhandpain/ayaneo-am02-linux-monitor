@@ -2,7 +2,7 @@
 import os, sys, time, zlib, struct, select, subprocess, shutil, glob, re, socket, fcntl, json, signal
 from datetime import datetime
 
-PORT = "/dev/ttyS0"
+PORT = os.environ.get("AM02_PORT", "/dev/ttyS0")
 SOCKET_PATH = os.environ.get("AM02_MONITOR_SOCK", "/run/am02-monitor.sock")
 RESP_LEN = 29
 
@@ -540,9 +540,26 @@ def build_share(cpu_pct, c_pwr, c_temp, c_freq, g_pct, g_pwr, g_temp, g_freq,
     put_str(b, 0xb6, 12, get_kernel_str())
     return b
 
-def open_port():
-    subprocess.run(["stty", "-F", PORT, "115200", "cs8", "-cstopb", "-parenb", "raw", "-echo", "clocal"], check=True)
-    fd = os.open(PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+def configure_port(port):
+    """Apply 115200 8N1 raw settings. Raises OSError on failure."""
+    try:
+        subprocess.run(
+            ["stty", "-F", port, "115200", "cs8", "-cstopb", "-parenb",
+             "raw", "-echo", "clocal"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except FileNotFoundError:
+        raise OSError("stty not found (install coreutils)")
+    except subprocess.TimeoutExpired:
+        raise OSError(f"stty timed out on {port}")
+    except subprocess.CalledProcessError as e:
+        raise OSError(f"stty failed on {port} (exit {e.returncode})")
+
+def open_port(port=None):
+    port = port or PORT
+    configure_port(port)
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
         import termios
         termios.tcflush(fd, termios.TCIOFLUSH)
@@ -599,6 +616,33 @@ def read_response(fd, timeout):
         buf.extend(chunk)
     return bytes(buf) if len(buf) == RESP_LEN else None
 
+def read_any(fd, timeout=1.2, maxlen=256):
+    """Read whatever the device sends within timeout, without expecting a frame."""
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while len(buf) < maxlen:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            readable = select.select([fd], [], [], remaining)[0]
+        except (OSError, ValueError):
+            break
+        if not readable:
+            break
+        try:
+            chunk = os.read(fd, maxlen - len(buf))
+        except (BlockingIOError, InterruptedError):
+            continue
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+        # Once something arrived, give the device a short grace period.
+        deadline = min(deadline, time.monotonic() + 0.2)
+    return bytes(buf)
+
 def parse_response(buf):
     return {
         "crc": struct.unpack_from("<I", buf, 0)[0],
@@ -637,6 +681,99 @@ def send_screen(fd, screen_en):
     time.sleep(0.3)
     os.write(fd, build_packet(2, screen_en))
     time.sleep(0.2)
+
+def candidate_ports():
+    """AM02_PORT first, then every ttyS/ttyUSB/ttyACM in numeric order."""
+    def key(p):
+        m = re.search(r"(\d+)$", p)
+        return (p.rstrip("0123456789"), int(m.group(1)) if m else 0)
+
+    ports = []
+    override = os.environ.get("AM02_PORT")
+    if override:
+        ports.append(override)
+    for pattern in ("/dev/ttyS*", "/dev/ttyUSB*", "/dev/ttyACM*"):
+        for p in sorted(glob.glob(pattern), key=key):
+            if p not in ports:
+                ports.append(p)
+    return ports
+
+def probe_port(port, timeout=1.2):
+    """Send OnConnect and classify the answer.
+
+    Returns ("ok", parsed) for a valid 29-byte echo, ("data", raw) for any other
+    bytes (useful to spot a silent screen or a firmware with a different reply),
+    or ("none", None).
+    """
+    fd = open_port(port)
+    try:
+        drain_input(fd)
+        frame = build_packet(1)
+        sent_crc = struct.unpack_from("<I", frame, 0)[0]
+        os.write(fd, frame)
+        data = read_any(fd, timeout, RESP_LEN * 2)
+    finally:
+        close_port(fd)
+
+    if len(data) >= RESP_LEN:
+        parsed = parse_response(data[:RESP_LEN])
+        if parsed["crc"] == sent_crc and parsed["cmd"] == 1:
+            return "ok", parsed
+    if data:
+        return "data", data
+    return "none", None
+
+def probe_ports():
+    ports = candidate_ports()
+    if not ports:
+        print("am02-monitor: no serial ports found", file=sys.stderr)
+        return 1
+    print("am02-monitor: stop the daemon first if it is running "
+          "(sudo systemctl stop am02-monitor)", file=sys.stderr)
+    print(f"am02-monitor: probing {len(ports)} port(s) at 115200 8N1, "
+          f"this can take up to ~{int(len(ports) * 1.2) + 5} s...", flush=True)
+    found = []
+    noisy = 0
+    skipped = 0
+    for port in ports:
+        try:
+            kind, payload = probe_port(port)
+        except OSError:
+            skipped += 1
+            continue
+        if kind == "ok":
+            print(f"  {port}: screen replied (cmd={payload['cmd']}, "
+                  f"status={payload['status']})", flush=True)
+            found.append(port)
+        elif kind == "data":
+            noisy += 1
+            head = payload[:48].hex(" ")
+            print(f"  {port}: got {len(payload)} byte(s), not a valid handshake: {head}",
+                  flush=True)
+        else:
+            print(f"  {port}: no reply", flush=True)
+
+    if skipped:
+        print(f"am02-monitor: {skipped} port(s) could not be configured and were skipped",
+              file=sys.stderr)
+
+    if found:
+        best = found[0]
+        print(f"am02-monitor: screen found on {best}", flush=True)
+        if best != PORT:
+            print(f"am02-monitor: set AM02_PORT={best} (for example in "
+                  f"/etc/am02-monitor.conf) and restart the service", flush=True)
+        return 0
+
+    if noisy:
+        print("am02-monitor: some port(s) sent data but no valid handshake; "
+              "paste the hex dump above when reporting the issue", file=sys.stderr)
+        return 1
+
+    print("am02-monitor: no screen replied on any serial port", file=sys.stderr)
+    print("am02-monitor: check the screen cable/BIOS and whether AYASpace drives it "
+          "correctly under Windows", file=sys.stderr)
+    return 1
 
 def control_screen(screen_en):
     fd = open_port()
@@ -716,12 +853,37 @@ def run_daemon():
 
     fd = None
     screen_enabled = True
+    screen_ok = False
+    last_warn = {}
+
+    def warn(key, msg, repeat_after=60.0):
+        now = time.monotonic()
+        prev = last_warn.get(key)
+        if prev is None or now - prev >= repeat_after:
+            print(msg, file=sys.stderr, flush=True)
+            last_warn[key] = now
+
+    def log_handshake(ok):
+        nonlocal screen_ok
+        screen_ok = ok
+        if ok:
+            print(f"am02-monitor: screen handshake OK on {PORT}", file=sys.stderr, flush=True)
+            last_warn.pop("handshake", None)
+            return
+        warn("handshake",
+             f"am02-monitor: no reply from the screen on {PORT}; the daemon keeps "
+             f"sending frames anyway. If the screen is on another UART, run "
+             f"'sudo am02-monitor --probe' or set AM02_PORT.")
+
     try:
         fd = open_port()
-        handshake(fd, screen_enabled)
     except Exception as e:
         print(f"am02-monitor: cannot open {PORT}: {e}", file=sys.stderr, flush=True)
-        if fd is not None:
+    else:
+        try:
+            log_handshake(handshake(fd, screen_enabled))
+        except OSError as e:
+            print(f"am02-monitor: serial error on {PORT}: {e}", file=sys.stderr, flush=True)
             close_port(fd)
             fd = None
 
@@ -749,6 +911,7 @@ def run_daemon():
             return {"ok": True, "screen": screen_enabled}
         if op == "status":
             return {"ok": True, "screen": screen_enabled, "port": fd is not None,
+                    "handshake": bool(fd is not None and screen_ok),
                     "tdp": round(tdp_watts, 1)}
         return {"ok": False, "error": f"unknown op: {op}"}
 
@@ -796,7 +959,7 @@ def run_daemon():
             if dt > 5.0:
                 if fd is not None:
                     try:
-                        handshake(fd, screen_enabled)
+                        log_handshake(handshake(fd, screen_enabled))
                     except OSError as e:
                         print(f"am02-monitor: re-handshake failed: {e}", file=sys.stderr, flush=True)
                         close_port(fd)
@@ -813,9 +976,17 @@ def run_daemon():
             if fd is None:
                 try:
                     fd = open_port()
-                    handshake(fd, screen_enabled)
                 except Exception as e:
-                    print(f"am02-monitor: serial reconnect failed: {e}", file=sys.stderr, flush=True)
+                    warn("reconnect", f"am02-monitor: serial reconnect failed: {e}")
+                    time.sleep(1.0)
+                    continue
+                last_warn.pop("reconnect", None)
+                try:
+                    log_handshake(handshake(fd, screen_enabled))
+                except OSError as e:
+                    warn("reconnect", f"am02-monitor: serial reconnect failed: {e}")
+                    close_port(fd)
+                    fd = None
                     time.sleep(1.0)
                     continue
 
@@ -887,6 +1058,8 @@ def run_daemon():
 def main():
     if len(sys.argv) > 1:
         arg = sys.argv[1].lower()
+        if arg in ("probe", "--probe", "-p"):
+            sys.exit(probe_ports())
         if arg in ("on", "off", "status"):
             try:
                 reply = request_daemon(arg)
@@ -910,13 +1083,20 @@ def main():
                 sys.exit(1)
             if arg == "status":
                 state = "on" if reply.get("screen") else "off"
-                port = "connected" if reply.get("port") else "reconnecting"
+                if reply.get("handshake"):
+                    port = "connected"
+                elif reply.get("port"):
+                    port = "no screen reply"
+                else:
+                    port = "reconnecting"
                 print(f"screen: {state} (serial: {port})")
+                if reply.get("port") and not reply.get("handshake"):
+                    print("hint: no handshake from the screen; run 'sudo am02-monitor --probe'")
                 tdp = reply.get("tdp")
                 if tdp:
                     print(f"tdp: {tdp:g} W")
             return
-        print("Usage: am02-monitor [on|off|status]", file=sys.stderr)
+        print("Usage: am02-monitor [on|off|status|--probe]", file=sys.stderr)
         sys.exit(1)
     run_daemon()
 
