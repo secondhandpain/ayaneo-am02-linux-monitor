@@ -6,8 +6,9 @@ if [[ $EUID -ne 0 ]]; then
    exit 1
 fi
 
-if [[ -z "${AM02_SKIP_HWCHECK:-}" && ! -e /dev/ttyS0 ]]; then
-   echo "Error: /dev/ttyS0 not found." >&2
+check_port="${AM02_PORT:-/dev/ttyS0}"
+if [[ -z "${AM02_SKIP_HWCHECK:-}" && ! -e "$check_port" ]]; then
+   echo "Error: $check_port not found." >&2
    echo "This installer is intended for the AYANEO AM02 with its front subscreen." >&2
    echo "Set AM02_SKIP_HWCHECK=1 to install anyway." >&2
    exit 1
@@ -15,6 +16,12 @@ fi
 
 install -m 755 am02-monitor.py /usr/local/bin/am02-monitor
 install -m 644 am02-monitor.service /etc/systemd/system/am02-monitor.service
+
+# On SELinux systems (Bazzite/Fedora Atomic) make sure the new files get the
+# expected labels even though /usr itself is read-only.
+if command -v restorecon >/dev/null 2>&1; then
+    restorecon -F /usr/local/bin/am02-monitor /etc/systemd/system/am02-monitor.service 2>/dev/null || true
+fi
 
 # Try loading it87 kernel module for Secure Boot-compatible fan RPM via hwmon.
 # 0x8628 is the empirically confirmed ID on the AM02; 0x8620 (IT8620E) is kept
@@ -64,4 +71,23 @@ fi
 systemctl daemon-reload
 systemctl enable --now am02-monitor.service
 
+sleep 1
+if command -v journalctl >/dev/null 2>&1; then
+    for _ in {1..14}; do
+        log="$(journalctl -u am02-monitor -b --no-pager 2>/dev/null || true)"
+        if grep -q "handshake OK" <<<"$log"; then
+            break
+        fi
+        if grep -q "no reply from the screen" <<<"$log"; then
+            echo
+            echo "Warning: the screen did not answer on $check_port."
+            echo "Find the right port with: sudo am02-monitor --probe"
+            echo "Then set AM02_PORT=<port> in /etc/am02-monitor.conf and restart the service."
+            break
+        fi
+        sleep 0.5
+    done
+fi
+
 echo "Done! AYANEO AM02 mini screen service is active."
+echo "Check it with: sudo am02-monitor status"
